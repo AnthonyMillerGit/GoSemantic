@@ -1,0 +1,50 @@
+name: version (read-only)
+
+# Runs on every push and pull request. It NEVER tags anything and needs NO
+# special permissions — safe even at a locked-down company where you can't
+# touch repo settings. Its only job is to compute/show the version so builds
+# and Docker images can be labeled consistently.
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read # read-only: cannot push, cannot tag. Nothing to lock down.
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (full history + tags)
+        uses: actions/checkout@v4
+        with:
+          # EDGE CASE: the default checkout is a shallow clone with NO tags,
+          # so gosem would think there's no history. Full depth is mandatory.
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Build gosem
+        run: go build -o gosem ./...
+
+      - name: Preview the next version (informational only)
+        id: ver
+        # --from commits just PREVIEWS what a commit-based release would produce.
+        # It changes nothing and exits 0 even when there's nothing to release.
+        run: ./gosem next --from commits --format github >> "$GITHUB_OUTPUT"
+
+      - name: Show the decision
+        run: |
+          echo "should_release = ${{ steps.ver.outputs.should_release }}"
+          echo "version        = ${{ steps.ver.outputs.version }}"
+          echo "bump           = ${{ steps.ver.outputs.bump }}"
+
+      # A Docker build on a normal push can tag its image with this value and
+      # never create a release, e.g.:
+      #   docker build -t myapp:${{ steps.ver.outputs.version }} .
+      # This is the "no permissions needed" win: consistent image tags without
+      # ever touching git or repo settings.
