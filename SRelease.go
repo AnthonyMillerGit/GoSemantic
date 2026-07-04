@@ -436,7 +436,7 @@ func emit(res result, f flags) {
 		b, _ := json.MarshalIndent(res, "", "  ")
 		payload = string(b) + "\n"
 	case "dotenv":
-		payload = fmt.Sprintf("SRELEASE_VERSION=%s\nSRELEASE_TAG=%s\nSRELEASE_SHOULD_RELEASE=%t\nSRELEASE_BUMP=%s\n",
+		payload = fmt.Sprintf("GOSEM_VERSION=%s\nGOSEM_TAG=%s\nGOSEM_SHOULD_RELEASE=%t\nGOSEM_BUMP=%s\n",
 			version, tag, res.ShouldRelease, res.Bump)
 	case "github":
 		// Append to $GITHUB_OUTPUT so later steps read steps.<id>.outputs.version
