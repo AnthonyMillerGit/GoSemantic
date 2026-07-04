@@ -1,14 +1,36 @@
-name: release
+name: release (manual)
 
-# Runs on every push to main. It NEVER fails the pipeline just because there's
-# nothing to release — that's the whole point.
+# This ONLY runs when a human deliberately clicks "Run workflow" and picks a
+# bump level. A normal push never lands here, so there are no surprise version
+# bumps during testing.
+#
+# The job is structured as a TRANSACTION using the "tag-last" pattern:
+#   1. compute the version ONCE and capture it in a variable
+#   2. build/publish artifacts with that exact version
+#   3. only if everything above succeeded, COMMIT the release by tagging it
+# If any step before the tag fails, no tag is created, so a re-run recomputes
+# the identical version and finishes cleanly. No manual version entry, ever.
 on:
-  push:
-    branches: [main, master]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump for this release"
+        type: choice
+        required: true
+        options:
+          - patch
+          - minor
+          - major
+      dry_run:
+        description: "Preview only? (compute the tag but don't create it)"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write # needed to push tags / create releases
+  # Needed to push the new tag. If your org forces GITHUB_TOKEN to read-only
+  # and won't allow this, a developer can run the same command from their own
+  # machine instead: gosem release --version <x.y.z> --push
+  contents: write
 
 jobs:
   release:
@@ -17,39 +39,42 @@ jobs:
       - name: Checkout (full history + tags)
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # srelease needs all commits & tags to compute the bump
+          fetch-depth: 0 # gosem needs every tag to know the current version
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version: "1.23"
 
-      - name: Build srelease
-        run: go build -o srelease ./...
+      - name: Build gosem
+        run: go build -o gosem ./...
 
-      - name: Compute next version
-        id: ver
-        run: ./srelease next --format github >> "$GITHUB_OUTPUT"
-
-      - name: Show decision
+      - name: Configure git identity
         run: |
-          echo "should_release = ${{ steps.ver.outputs.should_release }}"
-          echo "version        = ${{ steps.ver.outputs.version }}"
-          echo "tag            = ${{ steps.ver.outputs.tag }}"
-          echo "bump           = ${{ steps.ver.outputs.bump }}"
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      # Everything below is gated on an ACTUAL release being needed. Downstream
-      # steps (e.g. docker build/push) can read steps.ver.outputs.version too.
-      - name: Create & push tag
-        if: steps.ver.outputs.should_release == 'true'
-        env:
-          GIT_AUTHOR_NAME: github-actions
-          GIT_AUTHOR_EMAIL: github-actions@github.com
-          GIT_COMMITTER_NAME: github-actions
-          GIT_COMMITTER_EMAIL: github-actions@github.com
-        run: ./srelease release --push
+      # --- STEP 1: decide the version ONCE. Deterministic, no side effects. ---
+      - name: Compute version
+        id: compute
+        run: echo "version=$(./gosem next --bump ${{ inputs.bump }})" >> "$GITHUB_OUTPUT"
 
-      # Example of how a Docker step would consume the version cleanly:
-      # - name: Build & push image
-      #   if: steps.ver.outputs.should_release == 'true'
-      #   run: docker build -t myapp:${{ steps.ver.outputs.version }} .
+      # --- STEP 2: build & publish artifacts with that EXACT version. --------
+      # If this fails, the pipeline stops here and NO tag is created, so a
+      # retry safely recomputes the same version.
+      - name: Build & publish artifacts
+        run: |
+          echo "Building artifacts for version ${{ steps.compute.outputs.version }}"
+          # docker build -t myapp:${{ steps.compute.outputs.version }} .
+          # docker push  myapp:${{ steps.compute.outputs.version }}
+
+      # --- STEP 3 (LAST): commit the release by tagging the exact version. ---
+      # Using --version (absolute) makes this idempotent: if the tag already
+      # exists from a prior partial run, gosem exits 0 instead of failing.
+      - name: Commit the release (tag-last)
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ./gosem release --version "${{ steps.compute.outputs.version }}" --dry-run
+          else
+            ./gosem release --version "${{ steps.compute.outputs.version }}" --push
+          fi

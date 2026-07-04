@@ -33,7 +33,7 @@ func main() {
 	case "release":
 		os.Exit(cmdRelease(os.Args[2:]))
 	case "version", "--version", "-v":
-		fmt.Println("srelease " + toolVersion)
+		fmt.Println("gosem " + toolVersion)
 	case "help", "--help", "-h":
 		usage()
 	default:
@@ -44,28 +44,36 @@ func main() {
 }
 
 func usage() {
-	fmt.Print(`srelease — a predictable release-versioning tool
+	fmt.Print(`gosem — predictable release versioning (an alternative to semantic-release)
 
 USAGE:
-  srelease next     [flags]   Compute the next version. No side effects.
-  srelease release  [flags]   Create (and optionally push) the git tag.
-  srelease version            Print srelease's own version.
+  gosem next     [flags]   Show the next version. Never changes anything.
+  gosem release  [flags]   Create (and optionally push) the git tag.
+  gosem version            Print gosem's own version.
+
+THE MAIN IDEA:
+  You choose the bump. gosem never guesses and never releases on its own.
+
+  gosem release --bump minor      -> tags the next minor version
+  gosem next    --bump patch      -> just prints it, changes nothing
+  gosem release                   -> refuses: no --bump means no release
 
 COMMON FLAGS:
+  --bump <level>    major | minor | patch   (required unless --from is set)
+  --version <x.y.z> Release this EXACT version, skipping bump math. Ideal for the
+                    tag-last CI pattern: compute once with 'next', reuse here so
+                    retries stay idempotent.
   --prefix <s>      Tag prefix (default "v"), e.g. v1.2.3
-  --bump <level>    Force a bump: major|minor|patch|none (skips commit analysis)
-  --format <f>      Output format: plain|json|dotenv|github  (default plain)
+  --format <f>      plain | json | dotenv | github   (default plain)
   --output <file>   Also write the result to this file
-  --no-zero-major   In 0.x, let breaking changes bump to 1.0.0 (default: keep in 0.x)
+  --from <source>   Opt in to auto-detection instead of --bump:
+                      commits = decide the bump from conventional commit messages
+  --no-zero-major   In 0.x, let a breaking change reach 1.0.0
 
 RELEASE-ONLY FLAGS:
   --dry-run         Print what would happen; don't tag.
-  --push            Run 'git push' for the new tag after creating it.
+  --push            Push the new tag to origin.
   --message <s>     Annotated-tag message (default "Release <version>").
-
-Conventional-commit rules:
-  fix:/perf:  -> patch     feat: -> minor     feat!:/BREAKING CHANGE -> major
-  A commit containing "[skip release]" is ignored for that analysis.
 `)
 }
 
@@ -77,7 +85,7 @@ func cmdNext(args []string) int {
 	f := parseFlags(args)
 	res, err := analyze(f)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "srelease: "+err.Error())
+		fmt.Fprintln(os.Stderr, "gosem: "+err.Error())
 		return 1
 	}
 	emit(res, f)
@@ -89,7 +97,7 @@ func cmdRelease(args []string) int {
 	f := parseFlags(args)
 	res, err := analyze(f)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "srelease: "+err.Error())
+		fmt.Fprintln(os.Stderr, "gosem: "+err.Error())
 		return 1
 	}
 	emit(res, f)
@@ -105,6 +113,13 @@ func cmdRelease(args []string) int {
 		msg = "Release " + tag
 	}
 
+	// Idempotent: if this exact tag already exists, don't fail the pipeline on
+	// a re-run — just report it and exit cleanly.
+	if _, err := git("rev-parse", "-q", "--verify", "refs/tags/"+tag); err == nil {
+		fmt.Fprintf(os.Stderr, "Tag %s already exists — nothing to do.\n", tag)
+		return 0
+	}
+
 	if f.dryRun {
 		fmt.Fprintf(os.Stderr, "[dry-run] would create annotated tag %s (%q)\n", tag, msg)
 		if f.push {
@@ -114,14 +129,14 @@ func cmdRelease(args []string) int {
 	}
 
 	if _, err := git("tag", "-a", tag, "-m", msg); err != nil {
-		fmt.Fprintln(os.Stderr, "srelease: failed to create tag: "+err.Error())
+		fmt.Fprintln(os.Stderr, "gosem: failed to create tag: "+err.Error())
 		return 1
 	}
 	fmt.Fprintf(os.Stderr, "Created tag %s\n", tag)
 
 	if f.push {
 		if _, err := git("push", "origin", tag); err != nil {
-			fmt.Fprintln(os.Stderr, "srelease: failed to push tag: "+err.Error())
+			fmt.Fprintln(os.Stderr, "gosem: failed to push tag: "+err.Error())
 			return 1
 		}
 		fmt.Fprintf(os.Stderr, "Pushed %s to origin\n", tag)
@@ -136,6 +151,8 @@ func cmdRelease(args []string) int {
 type flags struct {
 	prefix    string
 	forceBump string
+	version   string
+	from      string
 	format    string
 	output    string
 	zeroMajor bool
@@ -145,7 +162,7 @@ type flags struct {
 }
 
 func parseFlags(args []string) flags {
-	f := flags{prefix: "v", format: "plain", zeroMajor: true}
+	f := flags{prefix: "v", format: "plain", zeroMajor: true, from: "explicit"}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		next := func() string {
@@ -160,6 +177,10 @@ func parseFlags(args []string) flags {
 			f.prefix = next()
 		case "--bump":
 			f.forceBump = next()
+		case "--version":
+			f.version = next()
+		case "--from":
+			f.from = next()
 		case "--format":
 			f.format = next()
 		case "--output":
@@ -175,7 +196,7 @@ func parseFlags(args []string) flags {
 		case "--message":
 			f.message = next()
 		default:
-			fmt.Fprintf(os.Stderr, "srelease: ignoring unknown flag %q\n", a)
+			fmt.Fprintf(os.Stderr, "gosem: ignoring unknown flag %q\n", a)
 		}
 	}
 	return f
@@ -201,18 +222,53 @@ func analyze(f flags) (result, error) {
 
 	current, fromTag := latestTag(f.prefix)
 
+	// Absolute target: "release exactly this version." This is what the
+	// tag-last pipeline uses — `next` computes the number once, and we reuse
+	// that exact value here so retries always target the same tag.
+	if f.version != "" {
+		target, ok := parseVersion(strings.TrimPrefix(f.version, f.prefix))
+		if !ok {
+			return result{}, fmt.Errorf("invalid --version %q (want X.Y.Z, e.g. 1.4.0)", f.version)
+		}
+		if !target.GreaterThan(current) {
+			fmt.Fprintf(os.Stderr, "note: target %s is not greater than current %s\n",
+				target.String(), current.String())
+		}
+		return result{
+			Current:       current,
+			Next:          target,
+			Bump:          "explicit",
+			FromTag:       fromTag,
+			Reasons:       []string{"explicit version requested: " + target.String()},
+			ShouldRelease: true,
+		}, nil
+	}
+
 	var level Bump
 	var reasons []string
 
-	if f.forceBump != "" {
-		level = parseBumpName(f.forceBump)
-		reasons = append(reasons, "forced bump: "+f.forceBump)
-	} else {
+	switch {
+	case f.forceBump != "":
+		// Explicit mode: the human told us the bump. Never guess.
+		lvl, ok := parseBumpName(f.forceBump)
+		if !ok {
+			return result{}, fmt.Errorf("invalid --bump %q (use major, minor, or patch)", f.forceBump)
+		}
+		level = lvl
+		reasons = append(reasons, "explicit bump requested: "+f.forceBump)
+
+	case f.from == "commits":
+		// Opt-in mode: read conventional commit messages.
 		commits, err := commitsSince(fromTag)
 		if err != nil {
 			return result{}, err
 		}
 		level, reasons = classify(commits)
+
+	default:
+		// No --bump and no --from: refuse to guess. Silence is safe.
+		return result{}, fmt.Errorf("no bump level given — pass --bump major|minor|patch, " +
+			"or opt in to auto-detection with --from commits")
 	}
 
 	res := result{
@@ -404,7 +460,7 @@ func emit(res result, f flags) {
 
 	if f.output != "" {
 		if err := os.WriteFile(f.output, []byte(payload), 0o644); err != nil {
-			fmt.Fprintln(os.Stderr, "srelease: could not write output file: "+err.Error())
+			fmt.Fprintln(os.Stderr, "gosem: could not write output file: "+err.Error())
 		}
 	}
 }
@@ -485,16 +541,16 @@ func (b Bump) String() string {
 	}
 }
 
-func parseBumpName(s string) Bump {
+func parseBumpName(s string) (Bump, bool) {
 	switch strings.ToLower(s) {
 	case "major":
-		return BumpMajor
+		return BumpMajor, true
 	case "minor":
-		return BumpMinor
+		return BumpMinor, true
 	case "patch":
-		return BumpPatch
+		return BumpPatch, true
 	default:
-		return BumpNone
+		return BumpNone, false
 	}
 }
 

@@ -1,0 +1,62 @@
+name: docker integration test
+
+# Proves the "no artifact drift" guarantee: the version gosem computes must
+# reach BOTH the Docker image tag and the git tag as the exact same value.
+#
+# It uses a FAUX `docker` (a shell function that just records the tag it was
+# handed) so the test needs no Docker daemon, no registry, and no secrets —
+# it runs anywhere and only checks the wiring, which is what we care about.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read # read-only: the test tags locally but never pushes
+
+jobs:
+  no-drift:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (full history + tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Build gosem
+        run: go build -o gosem ./...
+
+      - name: Version reaches Docker and git identically (tag-last)
+        run: |
+          set -euo pipefail
+          git config user.name ci && git config user.email ci@example.com
+
+          # --- faux docker: capture the tag it is told to build ---
+          IMGLOG="$(mktemp)"
+          docker() {
+            if [ "$1" = "build" ]; then
+              shift
+              while [ "${1:-}" != "-t" ] && [ "$#" -gt 0 ]; do shift; done
+              echo "${2#*:}" > "$IMGLOG"   # strip "name:" -> just the version
+            fi
+          }
+
+          # --- the tag-last pipeline, in miniature ---
+          V=$(./gosem next --bump minor)     # 1. compute once
+          docker build -t "myapp:$V" .       # 2. build artifact with that version
+          ./gosem release --version "$V"     # 3. tag LAST (local only, no --push)
+
+          IMAGE_TAG=$(cat "$IMGLOG")
+          echo "gosem=$V  image=$IMAGE_TAG  git_tag=v$V"
+
+          # --- assertions: fail the pipeline on ANY drift ---
+          test "$V" = "$IMAGE_TAG" \
+            || { echo "DRIFT: docker image tag ($IMAGE_TAG) != gosem version ($V)"; exit 1; }
+          git rev-parse -q --verify "refs/tags/v$V" >/dev/null \
+            || { echo "DRIFT: git tag v$V was not created"; exit 1; }
+
+          echo "OK: image tag == git tag == gosem version — no drift."
